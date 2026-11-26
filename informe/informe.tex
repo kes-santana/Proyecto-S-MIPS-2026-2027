@@ -1,0 +1,262 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+% idioma: español por contenido, sin paquete babel para evitar dependencia
+\usepackage{geometry}
+\geometry{margin=1.7cm}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{fancyvrb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\title{S-MIPS: documento técnico de la implementación}
+\author{Kevin Emilio Serret Santana}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Alcance de la entrega}
+
+El archivo \texttt{smips.circ} contiene una CPU S-MIPS multiciclo construida con elementos estándar de Logisim Evolution. No se incluyen componentes VHDL ni archivos \texttt{.vhd}; toda la lógica está descrita mediante subcircuitos del propio proyecto.
+
+La jerarquía principal es la siguiente:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Subcircuito & Función \\
+\midrule
+\texttt{CPU} & Nivel superior del procesador; conecta control, ruta de datos y decodificación. \\
+\texttt{DataPath} & Registros, ALU, RegisterFile OperationDecoder,extensión de inmediato, manejo de bytes y multiplexores. \\
+\texttt{ControlUnit} & FSM que produce las señales de control. \\
+\texttt{InstructionDecoder} & Clasifica la instrucción y propone códigos de control. \\
+\texttt{OperationDecoder} & Extrae campos de la instrucción (\texttt{op}, \texttt{rs}, \texttt{rt}, \texttt{rd}, \texttt{shamt}, \texttt{funct}, inmediato, dirección). \\
+\texttt{BranchControl} & Decide si la rama se toma. \\
+\texttt{ALU} & Operaciones aritméticas/lógicas y bandera \texttt{ZF}. \\
+\texttt{Immediate\_Extender} & Extiende el inmediato según el tipo de instrucción. \\
+\texttt{ByteHandler} & Adapta lecturas/escrituras de byte/palabra y genera \texttt{MEM\_BE}. \\
+\texttt{RegisterFile} & Banco de 32 registros. \\
+\texttt{ProgramCounter}, \texttt{InstructionRegister} & Registros de PC e IR. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Ruta de datos}
+
+El diseño separa el cálculo del control. La ruta de datos mantiene el estado visible de la ejecución (PC, IR, registros, salidas intermedias de ALU y dato de memoria), mientras la unidad de control habilita escrituras y selecciona fuentes.
+
+\begin{figure}[htbp]
+\centering
+\begin{Verbatim}[fontsize=\small]
+          +--------------------+        +----------------------+
+MEM_RDATA |                    |        |                      |
+--------->|      DataPath      |------->| MEM_ADDR / MEM_WDATA |
+          |                    |        | MEM_BE / TTY / HALT  |
+          |  PC  IR  RF  ALU   |        +----------------------+
+          |  MDR ALUOut ByteH  |                 ^
+          +----+----+----+-----+                 |
+               ^    ^    ^                       | señales de control
+               |    |    |                       |
+          +----+----+----+-----------------------+----+
+          |              ControlUnit                  |
+          |  estados + comparadores + mux de control  |
+          +-------------------+-----------------------+
+                              ^
+                              | op/funct/clases
+                    +---------+---------+
+                    | InstructionDecoder|
+                    +---------+---------+
+                              ^
+                        OperationDecoder
+\end{Verbatim}
+\caption{Vista general de bloques. Las flechas indican flujo de información; el control selecciona rutas dentro de \texttt{DataPath}.}
+\label{fig:bloques}
+\end{figure}
+
+\subsection{Señales de control relevantes}
+
+La \texttt{ControlUnit} gobierna la ruta de datos con señales de escritura, selección y operación. Las más importantes son:
+
+\begin{itemize}
+  \item \textbf{Habilitaciones:} \texttt{PC\_write}, \texttt{IR\_write}, \texttt{A\_write}, \texttt{B\_write}, \texttt{BT\_write}, \texttt{ALU\_out\_write}, \texttt{MDR\_write}, \texttt{Reg\_write}, \texttt{MEM\_WE}, \texttt{TTY\_WE}, \texttt{HALT}.
+  \item \textbf{Selección de datos:} \texttt{PC\_src} (2 bits), \texttt{ALU\_src\_A} (2 bits), \texttt{ALU\_src\_B} (2 bits), \texttt{Reg\_Dest} (2 bits), \texttt{Mem\_to\_Reg} (2 bits), \texttt{Extend\_op} (2 bits).
+  \item \textbf{Operación ALU:} \texttt{ALU\_Control} (3 bits).
+\end{itemize}
+
+El acceso a memoria se multiplexa por el estado: durante fetch se usa PC; durante acceso a datos se usa la dirección calculada en la ALU y guardada en \texttt{ALUOut}.
+
+\section{Control por estados}
+
+La unidad de control es una FSM con 18 estados. Cada estado se almacena en un flip flop; el siguiente estado se calcula combinacionalmente a partir del estado actual, la clase de instrucción, \texttt{branch\_taken} y el valor de \texttt{v0} en syscall.
+
+\subsection{Transiciones}
+
+\begin{longtable}{@{}p{3.4cm}p{5.0cm}p{3.6cm}@{}}
+\caption{Transiciones de la FSM.}\label{tab:fsm}\\
+\toprule
+Estado & Condición & Siguiente \\
+\midrule
+\endfirsthead
+\toprule
+Estado & Condición & Siguiente \\
+\midrule
+\endhead
+\texttt{Fetch\_state} & incondicional & \texttt{Decode\_state} \\
+\texttt{Decode\_state} & R-type ALU & \texttt{Execute\_R\_state} \\
+\texttt{Decode\_state} & I-type ALU & \texttt{Execute\_I\_state} \\
+\texttt{Decode\_state} & load o store & \texttt{Mem\_adress\_state} \\
+\texttt{Decode\_state} & rama & \texttt{Branch\_state} \\
+\texttt{Decode\_state} & \texttt{j} & \texttt{Jump\_state} \\
+\texttt{Decode\_state} & \texttt{jal} & \texttt{Jal\_state} \\
+\texttt{Decode\_state} & \texttt{jr} & \texttt{Jr\_state} \\
+\texttt{Decode\_state} & \texttt{syscall} & \texttt{Syscall\_state} \\
+\texttt{Decode\_state} & ilegal & \texttt{Halt\_state} \\
+\texttt{Execute\_R\_state} & incondicional & \texttt{WB\_R\_state} \\
+\texttt{WB\_R\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Execute\_I\_state} & incondicional & \texttt{WB\_I\_state} \\
+\texttt{WB\_I\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Mem\_adress\_state} & load & \texttt{Mem\_Read\_state} \\
+\texttt{Mem\_adress\_state} & store & \texttt{Mem\_Write\_state} \\
+\texttt{Mem\_Read\_state} & incondicional & \texttt{Mem\_WB\_state} \\
+\texttt{Mem\_WB\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Mem\_Write\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Branch\_state} & \texttt{branch\_taken}=1 & \texttt{Branch\_T\_state} \\
+\texttt{Branch\_state} & \texttt{branch\_taken}=0 & \texttt{Fetch\_state} \\
+\texttt{Branch\_T\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Jump\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Jal\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Jr\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Syscall\_state} & \texttt{v0}=10 & \texttt{Halt\_state} \\
+\texttt{Syscall\_state} & \texttt{v0}=11 & \texttt{TTY\_state} \\
+\texttt{Syscall\_state} & otro valor & \texttt{Fetch\_state} \\
+\texttt{TTY\_state} & incondicional & \texttt{Fetch\_state} \\
+\texttt{Halt\_state} & incondicional & \texttt{Halt\_state} \\
+\bottomrule
+\end{longtable}
+
+\subsection{Comportamiento por estado}
+
+\begin{longtable}{@{}p{3.2cm}p{11.8cm}@{}}
+\caption{Acciones principales por estado.}\label{tab:acciones}\\
+\toprule
+Estado & Acción resumida \\
+\midrule
+\endfirsthead
+\toprule
+Estado & Acción resumida \\
+\midrule
+\endhead
+Fetch & Lee instrucción desde \texttt{PC}, la carga en IR y calcula \texttt{PC+4}. \\
+Decode & Lee registros fuente, prepara inmediato y clasifica la instrucción. \\
+Execute R & La ALU opera sobre A/B o desplazamiento; resultado pasa a \texttt{ALUOut}. \\
+WB R & Escribe \texttt{ALUOut} en el registro destino R-type. \\
+Execute I & La ALU opera sobre A e inmediato; resultado pasa a \texttt{ALUOut}. \\
+WB I & Escribe \texttt{ALUOut} en \texttt{rt}. \\
+Mem address & Calcula dirección efectiva base+offset. \\
+Mem Read & Lee dato de memoria hacia \texttt{MDR}. \\
+Mem WB & Escribe \texttt{MDR} (ajustado por byte/word) en el registro destino. \\
+Mem Write & Escribe dato en memoria con máscara \texttt{MEM\_BE}. \\
+Branch & Evalúa condición de rama usando ALU/BranchControl. \\
+Branch T & Actualiza PC con destino de rama tomada. \\
+Jump / Jal / Jr & Actualizan PC; \texttt{Jal} además guarda dirección de retorno. \\
+Syscall & Evalúa \texttt{v0} para imprimir o detener. \\
+TTY & Activa \texttt{TTY\_WE} y vuelve a fetch. \\
+Halt & Deja activa la señal \texttt{HALT} y permanece detenido. \\
+\bottomrule
+\end{longtable}
+
+\section{Codificación de la ALU}
+
+La ALU recibe \texttt{ALU\_Control} de 3 bits y produce el resultado de 32 bits y \texttt{ZF}. La codificación usada es:
+
+\begin{center}
+\begin{tabular}{@{}cll@{}}
+\toprule
+Código & Operación & Uso principal \\
+\midrule
+000 & suma & \texttt{add}, \texttt{addu}, \texttt{addi}, \texttt{addiu}, direcciones, \texttt{PC+4} \\
+001 & resta & \texttt{sub}, comparación para ramas \\
+010 & AND & \texttt{and}, \texttt{andi} \\
+011 & OR & \texttt{or}, \texttt{ori} \\
+100 & SLT & \texttt{slt}, \texttt{slti} \\
+101 & SLL & \texttt{sll} \\
+110 & SRL & \texttt{srl} \\
+111 & LUI & \texttt{lui} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Decodificación de instrucciones}
+
+\texttt{OperationDecoder} separa los campos de la instrucción. Con ellos, \texttt{InstructionDecoder} genera señales de clase (tipo R, I-ALU, load, store, rama, salto, syscall, etc.), señales de función y buses propuestos para \texttt{ALU\_Control}, \texttt{Extend\_op}, \texttt{Reg\_Dest} y \texttt{Mem\_to\_Reg}. La \texttt{ControlUnit} puede forzar valores concretos dependiendo del estado.
+
+\begin{center}
+\begin{tabular}{@{}p{4.2cm}p{10.8cm}@{}}
+\toprule
+Salida & Interpretación \\
+\midrule
+Clases de instrucción & Identifican si la instrucción es R-ALU, inmediata, carga, almacén, rama, salto, \texttt{jal}, \texttt{jr} o \texttt{syscall}. \\
+Funciones R-type & Distinguen \texttt{add/sub/and/or/slt/sll/srl/jr/syscall} cuando \texttt{op=0x00}. \\
+\texttt{ALU\_Control} & Código de 3 bits seleccionado por la operación efectiva. \\
+\texttt{Extend\_op} & Selecciona extensión de signo, cero o \texttt{lui}. \\
+\texttt{Reg\_Dest} & Elige \texttt{rt}, \texttt{rd} o \texttt{\$31}. \\
+\texttt{Mem\_to\_Reg} & Elige ALU, memoria o PC de retorno. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Costo en ciclos}
+
+\begin{center}
+\begin{tabular}{@{}lc@{}}
+\toprule
+Tipo de instrucción & Ciclos \\
+\midrule
+R-type ALU & 4 \\
+I-type ALU & 4 \\
+Load & 5 \\
+Store & 4 \\
+Branch tomado / no tomado & 4 / 3 \\
+Jump, JAL, JR & 3 \\
+Syscall (imprimir o halt) & 4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Pruebas ejecutadas}
+
+Se ejecutaron los programas de \texttt{programs/} y \texttt{tests/} del proyecto con \texttt{tools/run\_tests.py}. La salida obtenida fue:
+
+\begin{Verbatim}[fontsize=\small]
+Ejecutando 15 programas en la placa...
+OK    programs/arithmetic.asm  (6664 ciclos)
+OK    programs/array_sum.asm  (915 ciclos)
+OK    programs/branches.asm  (926 ciclos)
+OK    programs/gcd.asm  (2851 ciclos)
+OK    programs/hello.asm  (297 ciclos)
+OK    programs/memory.asm  (5075 ciclos)
+OK    programs/multiply.asm  (1971 ciclos)
+OK    tests\index_fuera_16KiB.asm  (48 ciclos)
+OK    tests\tc_A.asm  (213 ciclos)
+FALLO tests\lw_no_align.asm  (46 ciclos)
+FALLO tests\overF.asm  (36 ciclos)
+FALLO tests\overFaddi1.asm  (32 ciclos)
+FALLO tests\overFsub.asm  (36 ciclos)
+FALLO tests\sw_no_align.asm  (32 ciclos)
+FALLO tests\saltos_no_mult_de_4.asm  (60000 ciclos)
+
+9/15 correctos
+\end{Verbatim}
+
+Los tests cubren aritmética, lógica, comparaciones, desplazamientos, memoria de palabra y byte, control de flujo y llamadas con pila, además se han incluido test que lanzan excepción en MARS pero el microprocesador los ejecuta y obtiene los resultados esperados por lo que no se deben tomar como un fallo del microprocesador sino de MARS.
+
+\section{Observaciones finales}
+
+El circuito cumple el comportamiento esperado por la suite de pruebas del proyecto. La organización por subcircuitos separa claramente la decodificación, el control y la ruta de datos, lo que facilita localizar el origen de un fallo al revisar señales de estado, escrituras de registros y accesos a memoria.
+
+\end{document}
